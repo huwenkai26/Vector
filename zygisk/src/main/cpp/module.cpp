@@ -6,6 +6,8 @@
 #include <elf/symbol_cache.h>
 #include <jni/jni_bridge.h>
 #include <sys/system_properties.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <zygisk.hpp>
@@ -133,6 +135,8 @@ private:
     // State managed within the class instance for each forked process.
     bool should_inject_ = false;
     bool is_manager_app_ = false;
+    void *standalone_dex_data_ = nullptr;
+    size_t standalone_dex_size_ = 0;
 };
 
 // =========================================================================================
@@ -227,6 +231,28 @@ void VectorModule::onLoad(zygisk::Api *api, JNIEnv *env) {
     // Create two singlton instances for classes Context and ConfigBridge
     instance_.reset(this);
     ConfigImpl::Init();
+    
+    // Daemonless fallback: open and mmap lspd.dex during onLoad (running as root).
+    const char *dex_path = "/data/adb/neozygisk-standalone/modules/zygisk_vector/framework/lspd.dex";
+    int fd = open(dex_path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && st.st_size > 0) {
+            standalone_dex_size_ = static_cast<size_t>(st.st_size);
+            standalone_dex_data_ = mmap(nullptr, standalone_dex_size_, PROT_READ, MAP_SHARED, fd, 0);
+            if (standalone_dex_data_ == MAP_FAILED) {
+                standalone_dex_data_ = nullptr;
+                standalone_dex_size_ = 0;
+                LOGE("Failed to mmap standalone dex file in onLoad.");
+            } else {
+                LOGI("Successfully mapped standalone dex file in onLoad, size={}", standalone_dex_size_);
+            }
+        }
+        close(fd);
+    } else {
+        LOGD("Could not open standalone dex file in onLoad. Relying on IPC bridge.");
+    }
+    
     LOGD("Vector Zygisk module loaded");
 }
 
@@ -314,28 +340,76 @@ void VectorModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args) {
 
     auto &ipc_bridge = IPCBridge::GetInstance();
     auto binder = ipc_bridge.RequestAppBinder(env_, args->nice_name);
+
+    int dex_fd = -1;
+    size_t dex_size = 0;
+
     if (!binder) {
-        LOGD("No IPC binder obtained for '{}'. Skipping injection.", nice_name_str.get());
-        SetAllowUnload(true);
-        return;
-    }
+        // Daemonless fallback: use the memory mapped during onLoad.
+        LOGD("No IPC binder for '{}'. Attempting daemonless fallback.", nice_name_str.get());
+        if (standalone_dex_data_ != nullptr && standalone_dex_size_ > 0) {
+            LOGI("Daemonless dex mapped from onLoad, size={}", standalone_dex_size_);
+            
+            // Create ByteBuffer directly from the pre-mapped memory
+            auto byte_buffer_class = lsplant::JNI_FindClass(env_, "java/nio/ByteBuffer");
+            auto dex_buffer = lsplant::ScopedLocalRef(env_, env_->NewDirectByteBuffer(standalone_dex_data_, standalone_dex_size_));
+            
+            if (!dex_buffer) {
+                LOGE("Failed to create DirectByteBuffer for daemonless DEX.");
+                SetAllowUnload(true);
+                return;
+            }
 
-    // Fetch resources from the manager service.
-    auto [dex_fd, dex_size] = ipc_bridge.FetchFrameworkDex(env_, binder.get());
-    if (dex_fd < 0) {
-        LOGE("Failed to fetch framework DEX for '{}'.", nice_name_str.get());
-        SetAllowUnload(true);
-        return;
-    }
+            // Get SystemClassLoader
+            auto classloader_class = lsplant::JNI_FindClass(env_, "java/lang/ClassLoader");
+            auto getsyscl_mid = lsplant::JNI_GetStaticMethodID(env_, classloader_class.get(), "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+            auto system_classloader = lsplant::JNI_CallStaticObjectMethod(env_, classloader_class.get(), getsyscl_mid);
+            
+            // Create InMemoryDexClassLoader
+            auto in_memory_cl_class = lsplant::JNI_FindClass(env_, "dalvik/system/InMemoryDexClassLoader");
+            auto init_mid = lsplant::JNI_GetMethodID(env_, in_memory_cl_class.get(), "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+            auto new_cl = lsplant::ScopedLocalRef(env_, env_->NewObject(in_memory_cl_class.get(), init_mid, dex_buffer.get(), system_classloader.get()));
+            
+            if (env_->ExceptionCheck() || !new_cl) {
+                LOGE("Failed to create InMemoryDexClassLoader instance.");
+                env_->ExceptionClear();
+                SetAllowUnload(true);
+                return;
+            }
+            inject_class_loader_ = env_->NewGlobalRef(new_cl.get());
+            LOGV("Framework ClassLoader created successfully.");
+        } else {
+            LOGE("Daemonless load failed: no mapped dex data. Skipping injection.");
+            SetAllowUnload(true);
+            return;
+        }
+    } else {
+        // Normal IPC path: fetch dex from manager service.
+        auto [fd, sz] = ipc_bridge.FetchFrameworkDex(env_, binder.get());
+        dex_fd = fd;
+        dex_size = sz;
+        auto obfs_map = ipc_bridge.FetchObfuscationMap(env_, binder.get());
+        ConfigBridge::GetInstance()->obfuscation_map(std::move(obfs_map));
 
-    auto obfs_map = ipc_bridge.FetchObfuscationMap(env_, binder.get());
-    ConfigBridge::GetInstance()->obfuscation_map(std::move(obfs_map));
+        if (dex_fd < 0 || dex_size == 0) {
+            LOGE("Failed to obtain valid framework DEX for '{}'.", nice_name_str.get());
+            if (dex_fd >= 0) close(dex_fd);
+            SetAllowUnload(true);
+            return;
+        }
 
-    {
-        PreloadedDex dex(dex_fd, dex_size);
-        this->LoadDex(env_, std::move(dex));
+        {
+            PreloadedDex dex(dex_fd, dex_size);
+            if (dex.data() == nullptr || dex.size() == 0) {
+                LOGE("PreloadedDex mapping failed. Skipping injection.");
+                close(dex_fd);
+                SetAllowUnload(true);
+                return;
+            }
+            this->LoadDex(env_, std::move(dex));
+        }
+        close(dex_fd);
     }
-    close(dex_fd);  // The FD is duplicated by mmap, we can close it now.
 
     // Initialize ART hooks via the native library.
     this->InitArtHooker(env_, init_info_);
@@ -347,7 +421,8 @@ void VectorModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args) {
     // Hand off control to the Java side of the framework.
     this->FindAndCall(
         env_, "forkCommon", "(ZZLjava/lang/String;Ljava/lang/String;Landroid/os/IBinder;)V",
-        JNI_FALSE, JNI_FALSE, args->nice_name, args->app_data_dir, binder.get(), is_manager_app_);
+        JNI_FALSE, JNI_FALSE, args->nice_name, args->app_data_dir,
+        binder ? binder.get() : nullptr, is_manager_app_);
 
     LOGV("Injected Vector framework into '{}'.", nice_name_str.get());
     SetAllowUnload(false);  // We are injected, PREVENT module unloading.
